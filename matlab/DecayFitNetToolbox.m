@@ -3,7 +3,7 @@ classdef DecayFitNetToolbox < handle
     properties        
     end
     properties (SetAccess = private)
-        version = '0.1.0'
+        version = '0.1.2'
         outputSize = 100  % Timesteps of resampled RIRs
         nSlopes
         onnxPath
@@ -46,6 +46,11 @@ classdef DecayFitNetToolbox < handle
             
             obj.networkName = sprintf('DecayFitNet_%s', slopeMode);
             
+            pe = pyenv;
+            if strcmp(pe.Version, "") || isempty(pe.Version)
+                error(sprintf("MATLAB does not know where your Python executable is located. \n Please run pyenv('Version', <path_to_your_python_executable>). \n\n More info: https://www.mathworks.com/help/releases/R2022a/matlab/matlab_external/install-supported-python-implementation.html"));
+            end
+
             % Load ONNX model:
             if exist(fullfile(obj.onnxPath, [obj.networkName, 'model.mat']), 'file')
                 fprintf('Loading precompiled model %smodel.mat\n', obj.networkName)

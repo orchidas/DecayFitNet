@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torchaudio.functional
 from torch.utils.data import Dataset
 import scipy
 import scipy.stats
@@ -13,7 +14,7 @@ import h5py
 class DecayDataset(Dataset):
     """Decay dataset."""
 
-    def __init__(self, n_slopes_max=3, edcs_per_slope=50000, testset_flag=False, exactly_n_slopes_mode=False):
+    def __init__(self, n_slopes_max=3, edcs_per_slope=100000, testset_flag=False, exactly_n_slopes_mode=False):
         """
         Args:
         """
@@ -333,24 +334,45 @@ def discard_last_n_percent(edc: torch.Tensor, n_percent: float) -> torch.Tensor:
     return out
 
 
-def discard_below(edc: torch.Tensor, threshold_val: float) -> torch.Tensor:
+def _discard_below(edc: torch.Tensor, threshold_val: float) -> torch.Tensor:
     # set all values below minimum to 0
     out = edc.detach().clone()
     out[out < threshold_val] = 0
 
-    out = discard_trailing_zeros(out)
+    out = _discard_trailing_zeros(out)
     return out
 
 
-def discard_trailing_zeros(rir: torch.Tensor) -> torch.Tensor:
-    out = rir.detach().clone()
-
+def _discard_trailing_zeros(rir: torch.Tensor) -> torch.Tensor:
     # find first non-zero element from back
-    last_above_thres = out.shape[-1] - torch.argmax((out.flip(-1) != 0).squeeze().int())
+    last_above_thres = rir.shape[-1] - torch.argmax((rir.flip(-1) != 0).squeeze().int())
 
     # discard from that sample onwards
-    out = out[..., :last_above_thres]
+    out = rir[..., :last_above_thres]
     return out
+
+
+def check_format(rir):
+    rir = torch.as_tensor(rir).detach().clone()
+
+    if len(rir.shape) == 1:
+        rir = rir.reshape(1, -1)
+
+    if rir.shape[0] > rir.shape[1]:
+        rir = torch.swapaxes(rir, 0, 1)
+        print(f'Swapped axes to bring rir into the format [{rir.shape[0]} x {rir.shape[1]}]. This should coincide '
+              f'with [n_channels x rir_length], which is the expected input format to the function you called.')
+    return rir
+
+
+def rir_onset(rir):
+    spectrogram_trans = torchaudio.transforms.Spectrogram(n_fft=64, win_length=64, hop_length=4)
+    spectrogram = spectrogram_trans(rir)
+    windowed_energy = torch.sum(spectrogram, dim=len(spectrogram.shape)-2)
+    delta_energy = windowed_energy[..., 1:] / (windowed_energy[..., 0:-1]+1e-16)
+    highest_energy_change_window_idx = torch.argmax(delta_energy)
+    onset = int((highest_energy_change_window_idx-2) * 4 + 64)
+    return onset
 
 
 class PreprocessRIR(nn.Module):
@@ -386,20 +408,17 @@ class PreprocessRIR(nn.Module):
     def get_filter_frequencies(self):
         return self.filterbank.get_center_frequencies()
 
-    def forward(self, input: torch.Tensor, input_is_edc: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict]:
-        if len(input.shape) == 1:
-            input = input.unsqueeze(1)
-        if input.shape[0] > input.shape[-1]:
-            input = input.swapaxes(0, -1)
+    def forward(self, input_rir: torch.Tensor, input_is_edc: bool = False, analyse_full_rir=True) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict]:
+        input_rir = check_format(input_rir)
 
         if input_is_edc:
-            norm_vals = torch.max(input, dim=-1, keepdim=True).values  # per channel
-            schroeder_decays = input / norm_vals
-            if len(input.shape) == 2:
+            norm_vals = torch.max(input_rir, dim=-1, keepdim=True).values  # per channel
+            schroeder_decays = input_rir / norm_vals
+            if len(input_rir.shape) == 2:
                 schroeder_decays = schroeder_decays.unsqueeze(1)
         else:
             # Extract decays from RIR: Do backwards integration
-            schroeder_decays, norm_vals = self.schroeder(input)
+            schroeder_decays, norm_vals = self.schroeder(input_rir, analyse_full_rir=analyse_full_rir)
 
         # Convert to dB
         schroeder_decays_db = 10 * torch.log10(schroeder_decays + self.eps)
@@ -438,8 +457,15 @@ class PreprocessRIR(nn.Module):
 
         return schroeder_decays_db, time_axis, norm_vals, scale_adjust_factors
 
-    def schroeder(self, rir: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        out = discard_trailing_zeros(rir)
+    def schroeder(self, rir: torch.Tensor, analyse_full_rir=True) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Check that RIR is in correct format/shape and return it in correct format if it wasn't before
+        rir = check_format(rir)
+
+        if not analyse_full_rir:
+            onset = rir_onset(rir)
+            rir = rir[..., onset:]
+
+        out = _discard_trailing_zeros(rir)
 
         # Filter
         out = self.filterbank(out)
@@ -449,7 +475,7 @@ class PreprocessRIR(nn.Module):
 
         # Backwards integral
         out = torch.flip(out, [2])
-        out = (1 / out.shape[2]) * torch.cumsum(out ** 2, 2)
+        out = torch.cumsum(out ** 2, 2)
         out = torch.flip(out, [2])
 
         # Normalize to 1
@@ -583,3 +609,75 @@ def generate_synthetic_edc_np(t_vals, a_vals, noise_level, time_axis, compensate
 
     edc_model = np.concatenate((exponentials, noise), value_dim)
     return edc_model
+
+
+def schroeder_to_envelope(schroeder_T, schroeder_A, fs):
+    assert schroeder_T.shape == schroeder_A.shape, 'Dimensions mismatch between T and A.'
+    assert np.any(schroeder_T.shape == schroeder_A.shape), 'modelT and modelA have different sizes.'
+
+    # Go from decay time (~T60) to decay rate of exp(-decayRate*t) with t being
+    # time in samples
+    decay_rate = decay_time_to_decay_rate(schroeder_T, fs)
+
+    # Exponential exp(-decayRate*t) = [exp(-decayRate)]^t = decayPerSample^t
+    decay_per_sample = np.exp(-decay_rate)
+
+    # Use geometric sum to calculate sum_t=0^inf {decayPerSample^t}
+    decay_energy = 1 / (1 - decay_per_sample)
+
+    # We want sum_t=0^inf {gaussianNoise(t) * envelope(t) * scaling} = 1, so we
+    # can scale the decay model amplitudes with scaling. Gaussian noise has
+    # RMS=1, so we can ignore it.
+    scaling = np.sqrt(1 / decay_energy)
+    envelope_A = np.sqrt(schroeder_A) * scaling
+
+    envelope_T = schroeder_T_to_envelope_T(schroeder_T)
+    return envelope_T, envelope_A
+
+
+def decay_kernel(t_vals, time_axis):
+    if len(t_vals.shape) == 2:
+        if t_vals.shape[0] > t_vals.shape[1]:
+            t_vals = t_vals.T  # should be row vector
+    elif len(t_vals.shape) == 1:
+        t_vals = t_vals[np.newaxis, :]
+    else:
+        raise ValueError('Dimensions of tVals are unsupported.')
+
+    if len(time_axis.shape) == 1:
+        time_axis = time_axis[:, np.newaxis]
+    elif len(time_axis.shape) == 2:
+        if time_axis.shape[1] > time_axis.shape[0]:
+            time_axis = time_axis.T  # should be column vector
+    else:
+        raise ValueError('Dimensions of timeAxis are unsupported.')
+
+    # Calculate decay rates, based on the requirement that after T60 seconds, the level must drop to -60dB
+    tau_vals = np.log(1e6) / t_vals
+
+    # Calculate exponentials from decay rates
+    time_vals = -time_axis * tau_vals
+    exponentials = np.exp(time_vals)
+
+    # Calculate noise
+    L = len(time_axis)
+    noise = np.linspace(1, 1/L, L)
+
+    # Assemble decay kernel
+    D = np.column_stack((exponentials, noise))
+    return D
+
+
+def decay_time_to_decay_rate(decay_time, fs):
+    # Convert between exp((-13.8*t)/(fs*decayTime)) and exp(-decayRate*t) with
+    # t being time in samples
+    decay_rate = np.log(1e6) / (decay_time * fs)
+    return decay_rate
+
+
+def schroeder_T_to_envelope_T(schroeder_T):
+    assert len(schroeder_T.shape) == 1, 'modelT must be a row vector.'
+    # Envelope is in linear scale, not quadratic, therefore decay rates halve,
+    # and T values double
+    envelope_T = 2 * schroeder_T
+    return envelope_T
